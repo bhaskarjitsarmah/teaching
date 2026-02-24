@@ -398,6 +398,52 @@ if user_input := st.chat_input("Ask me anything..."):
         # ── STAGE 3: Output guardrail (symbolic — cross-verify answer vs tools) ──
         output_check = verify_output(current_turn_messages, final_answer)
 
+        # ── GUARDRAIL SCORES → Langfuse ───────────────────────────────────────
+        # Stage 1: input passed (we only reach here if it wasn't blocked)
+        langfuse_client.create_score(
+            trace_id=turn_trace_id,
+            name="input_guardrail_passed",
+            value=1.0,
+            data_type="NUMERIC",
+            comment="Input passed all symbolic guardrail rules before reaching the LLM.",
+        )
+
+        # Stage 2: detect tool calls blocked by the arg validator (in-graph)
+        blocked_tool_calls = [
+            msg for msg in current_turn_messages
+            if type(msg).__name__ == "ToolMessage"
+            and msg.content.startswith("[GUARDRAIL BLOCKED]")
+        ]
+        tool_arg_passed = 0.0 if blocked_tool_calls else 1.0
+        tool_arg_comment = (
+            f"{len(blocked_tool_calls)} tool call(s) blocked by arg validator: "
+            + "; ".join(m.content for m in blocked_tool_calls)
+            if blocked_tool_calls
+            else "All tool arguments passed symbolic validation."
+        )
+        langfuse_client.create_score(
+            trace_id=turn_trace_id,
+            name="tool_arg_guardrail_passed",
+            value=tool_arg_passed,
+            data_type="NUMERIC",
+            comment=tool_arg_comment,
+        )
+
+        # Stage 3: output verification
+        output_passed = 0.0 if output_check.warnings else 1.0
+        langfuse_client.create_score(
+            trace_id=turn_trace_id,
+            name="output_guardrail_passed",
+            value=output_passed,
+            data_type="NUMERIC",
+            comment=(
+                "Output passed all symbolic verification rules."
+                if not output_check.warnings
+                else " | ".join(output_check.warnings)
+            ),
+        )
+        # ─────────────────────────────────────────────────────────────────────
+
         # Display answer + trustworthiness badge
         st.markdown(final_answer)
         st.caption(trustworthiness_badge(composite))
