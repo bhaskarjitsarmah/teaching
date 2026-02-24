@@ -13,8 +13,14 @@ from dotenv import load_dotenv
 import streamlit as st
 from langfuse import get_client
 from langfuse.langchain import CallbackHandler
-from langchain_core.messages import HumanMessage, SystemMessage, BaseMessage
+from langchain_core.messages import HumanMessage, SystemMessage, BaseMessage, ToolMessage
 from langchain_core.tools import tool
+from guardrails import (
+    input_guardrail,
+    TOOL_VALIDATORS, TOOL_ARG_KEY,
+    verify_output,
+    classify_intent, QueryIntent,
+)
 from langchain_openai import ChatOpenAI
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
@@ -168,11 +174,60 @@ def build_agent():
     def should_continue(state: AgentState) -> str:
         return "use_tools" if state["messages"][-1].tool_calls else "done"
 
-    tool_node = ToolNode(tools)
+    # ── Neuro-Symbolic bridge: validate tool args (symbolic) then execute (neural)
+    tool_map = {t.name: t for t in tools}
+
+    def validated_tool_node(state: AgentState) -> dict:
+        """
+        Stage-2 guardrail node.
+
+        For each tool call in the last AIMessage:
+          • Run the symbolic validator for that tool's argument.
+          • If BLOCKED  → inject a synthetic ToolMessage with the guardrail error.
+          • If VALID    → execute the actual tool and return its ToolMessage.
+
+        This replaces LangGraph's built-in ToolNode so the symbolic layer
+        sits between every LLM decision and every tool execution.
+        """
+        last_msg = state["messages"][-1]
+        tool_messages = []
+
+        for tc in last_msg.tool_calls:
+            tool_name = tc["name"]
+            validator = TOOL_VALIDATORS.get(tool_name)
+            arg_key   = TOOL_ARG_KEY.get(tool_name)
+
+            # Run symbolic validation if a validator exists for this tool
+            if validator and arg_key:
+                arg_value = tc["args"].get(arg_key, "")
+                result    = validator(arg_value)
+                if result.blocked:
+                    tool_messages.append(ToolMessage(
+                        tool_call_id=tc["id"],
+                        content=f"[GUARDRAIL BLOCKED] {result.block_reason}",
+                    ))
+                    continue  # Skip actual tool execution for this call
+
+            # Valid — execute the real tool
+            tool_obj = tool_map.get(tool_name)
+            if tool_obj:
+                try:
+                    output = tool_obj.invoke(tc["args"])
+                    tool_messages.append(ToolMessage(
+                        tool_call_id=tc["id"],
+                        content=str(output),
+                    ))
+                except Exception as e:
+                    tool_messages.append(ToolMessage(
+                        tool_call_id=tc["id"],
+                        content=f"Error: {e}",
+                    ))
+
+        return {"messages": tool_messages}
 
     builder = StateGraph(AgentState)
     builder.add_node("llm", llm_node)
-    builder.add_node("tools", tool_node)
+    builder.add_node("tools", validated_tool_node)
     builder.add_edge(START, "llm")
     builder.add_conditional_edges("llm", should_continue, {"use_tools": "tools", "done": END})
     builder.add_edge("tools", "llm")
@@ -217,6 +272,15 @@ with st.sidebar:
     st.markdown("🧮 **calculator** — arithmetic expressions")
     st.markdown("🌤️ **get_weather** — cities: Mumbai, Delhi, Bangalore, London, New York, Chennai, Kolkata")
 
+    st.divider()
+    st.markdown("### Neuro-Symbolic Guardrails")
+    st.markdown("**Stage 1 — Input** 🛡️")
+    st.caption("Blocks jailbreaks, injections, spam before the LLM sees the query")
+    st.markdown("**Stage 2 — Tool Args** ⚙️")
+    st.caption("Validates tool arguments inside the graph before execution")
+    st.markdown("**Stage 3 — Output** 🔍")
+    st.caption("Cross-verifies LLM answer against tool results for hallucinations")
+
 # Render existing chat history
 for msg in st.session_state.display_messages:
     with st.chat_message(msg["role"]):
@@ -238,10 +302,38 @@ for msg in st.session_state.display_messages:
 # Chat input
 if user_input := st.chat_input("Ask me anything..."):
 
-    # Show user message immediately
+    # ── STAGE 1: Input guardrail (symbolic — runs before LLM) ────────────────
+    input_check = input_guardrail.evaluate(user_input)
+
+    # Show user message (always, so the conversation stays coherent)
     st.session_state.display_messages.append({"role": "user", "content": user_input})
     with st.chat_message("user"):
         st.markdown(user_input)
+
+        # Symbolic intent badge — pure rule-based, zero LLM cost
+        intent = classify_intent(user_input)
+        intent_label = {
+            QueryIntent.MATH:      "🧮 Math query",
+            QueryIntent.WEATHER:   "🌤️ Weather query",
+            QueryIntent.BOTH:      "🧮🌤️ Math + Weather query",
+            QueryIntent.OFF_TOPIC: "💬 General query (no tool signals)",
+        }[intent]
+        st.caption(f"Intent: {intent_label}")
+
+    # Hard stop — blocked by input guardrail
+    if input_check.blocked:
+        with st.chat_message("assistant"):
+            st.error(f"🛡️ **Input blocked by guardrail**\n\n{input_check.block_reason}")
+        st.session_state.display_messages.append({
+            "role": "assistant",
+            "content": f"🛡️ Input blocked: {input_check.block_reason}",
+        })
+        st.stop()
+
+    # Soft warnings — show but continue
+    if input_check.warnings:
+        for w in input_check.warnings:
+            st.warning(f"⚠️ Guardrail warning: {w}")
 
     # Run the agent
     with st.chat_message("assistant"):
@@ -303,9 +395,18 @@ if user_input := st.chat_input("Ask me anything..."):
         )
         # ─────────────────────────────────────────────────────────────────────
 
+        # ── STAGE 3: Output guardrail (symbolic — cross-verify answer vs tools) ──
+        output_check = verify_output(current_turn_messages, final_answer)
+
         # Display answer + trustworthiness badge
         st.markdown(final_answer)
         st.caption(trustworthiness_badge(composite))
+
+        # Surface output guardrail warnings if any
+        if output_check.warnings:
+            with st.expander("🛡️ Output guardrail warnings"):
+                for w in output_check.warnings:
+                    st.warning(w)
 
         # Show tool trace in expander if tools were used
         if trace_lines:
